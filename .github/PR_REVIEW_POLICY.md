@@ -10,25 +10,14 @@ every PR before it can merge.
 
 ## How to start a review
 
-Comment `/review` on the pull request. Anything after it is passed to the
-reviewer as a note, for example `/review check the retry logic`.
+Start a comment on the PR's Conversation tab with `/review`. Add optional
+instructions after the command. Opening a PR or pushing a new commit does not
+start a review. Inline review comments and review bodies do not start one either.
 
-Nothing starts on its own. Opening a PR, pushing to it or marking it ready
-does not run the reviewer; ask again with `/review` after new commits.
-
-| Who comments `/review` | Same-repository branch | Branch from a fork |
-|---|---|---|
-| Owner, member or collaborator, or anyone with write access | Runs | Runs from a **conversation** comment. An inline review comment or review body does nothing, because GitHub gives those events on fork PRs no secrets. |
-| A bot (any GitHub App, Capy included) | Runs, if the comment starts with `/review` | Refused. A maintainer must comment `/review`. |
-| Anyone else | Refused | Refused |
-
-"Owner, member or collaborator" is GitHub's `author_association` on the comment.
-GitHub reports an organization member whose membership is private as
-`CONTRIBUTOR`, so the workflow also accepts anyone whose permission on this
-repository is write, maintain or admin. A bot is accepted only on a
-same-repository branch, because pushing such a branch needs write access to this
-repository; a bot's name says nothing about who is using it. If your `/review`
-does nothing, open the run's **authorize** job: its notice says why.
+A human with current write, maintain or admin permission can request a review.
+For a PR from a fork, a human maintainer must request it. A bot can request
+review of a same-repository change. Dependabot and the review bot are excluded.
+The workflow checks current repository permissions even for organization members.
 
 ## What the reviewer does
 
@@ -52,12 +41,12 @@ all of these hold:
 - at most 1,000 lines changed (additions plus deletions; files inside any
   `docs/` folder do not count);
 - the PR's latest commit is still the one it reviewed;
-- the PR's branch is in this repository, and its author is an owner, member or
-  collaborator, has write access, or is a bot that pushed that branch.
+- the PR's branch is in this repository, and its author currently has write,
+  maintain or admin permission, or is a bot that pushed that branch.
 
-Otherwise it posts the same findings as a comment. A fork or an outside
-contributor's PR therefore never gets a bot approval, because its content could
-have been written to steer the reviewer.
+Otherwise it posts the same findings as a comment. A PR from a fork or from an
+author without current write access therefore never gets a bot approval, because
+its content could have been written to steer the reviewer.
 
 **The bot's approval is never enough to merge.** The `main` ruleset requires a
 code-owner review, `CODEOWNERS` assigns every path to human maintainers, and
@@ -79,18 +68,18 @@ shows credentials, tokens or real customer data. For changes to documentation,
 tests, comments or formatting only, write
 `Live verification: not needed — <reason>`.
 
-This repository has no CI. Live verification for a skill change is installing
-the skill in a coding agent, running the task it describes, and showing what
-the agent did.
+This repository has no CI. For workflow changes, run
+`node .github/tests/review.cjs` locally and rehearse live GitHub event, token
+and App-posting behavior in an isolated public repository (see
+[`.github/releases/README.md`](./releases/README.md)). Live verification for a
+skill change is installing the skill in a coding agent, running the task it
+describes, and showing what the agent did.
 
 ## Safety in a public repository
 
-- **Forks never get secrets.** The workflow runs only on comments. A
-  conversation comment runs this repository's default-branch copy of the
-  workflow. An inline review comment or review body runs the PR's own copy, but
-  on a fork PR GitHub gives that run no secrets and a read-only token, and the
-  authorize job refuses it. The secrets are reachable only from a run the
-  authorize job accepted.
+- **Maintainer review for forks.** A PR conversation comment runs the
+  default-branch workflow. The authorization job has read-only access and no
+  review credentials. The review job runs only after authorization.
 - **Nothing from the PR is executed.** The job checks out the base branch, reads
   the PR as git objects, and installs or builds nothing. Codex loads its
   instruction files and config from the base branch, never from the PR.
@@ -104,8 +93,9 @@ the agent did.
   comments are text the model reads, and anyone can write them. Crafted text
   could make the reviewer miss a problem, write a misleading summary, or post an
   odd comment as the bot. It cannot reach secrets, the network or the
-  repository. The bot never approves a fork or outside contributor's PR, a
-  human code owner must approve every PR, and approvals are dismissed on push.
+  repository. The bot never approves a fork PR or a PR from an author without
+  current write access, a human code owner must approve every PR, and approvals
+  are dismissed on push.
   The reviewer is told to report instructions aimed at it as an ERROR.
 
 ## Setup and failures
