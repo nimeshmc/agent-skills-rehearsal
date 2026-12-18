@@ -59,8 +59,11 @@ dedicated test GitHub App (keeping `authorize` free of review secrets):
    - Live `getCollaboratorPermissionLevel` calls succeed with both the
      `authorize` job token and the posting App token.
    - Accepted runs execute the pinned Actions, post feedback on the reviewed
-     head SHA, and complete the `PR Review` check with `success`.
-   - Zero-blocking-finding runs post `APPROVE` + `ai-approved` only for
+     head SHA, and complete the `PR Review` workflow successfully.
+   - The read token is revoked before inference. Only the posting token
+     requests a write scope (Pull requests). Verify a failed revocation stops
+     the review and a malformed response never appears as a raw comment.
+   - Zero-blocking-finding runs post `APPROVE` only for
      same-repository PRs whose author has current write/maintain/admin access
      and has a GitHub User account. Forks, bots and authors without write access receive
      comments only.

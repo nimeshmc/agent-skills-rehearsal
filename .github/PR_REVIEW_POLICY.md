@@ -21,9 +21,9 @@ The workflow checks current repository permissions even for organization members
 ## What the reviewer does
 
 1. The **authorize** job checks the rules above. It has no secrets.
-2. The **pr-review** job reacts with 👀, opens a `PR Review` check on the PR's
-   latest commit, saves the PR's description, comments, reviews, commits and
-   checks to files, and checks out the **base** branch.
+2. The **pr-review** job saves PR metadata, comments, reviews, commits and
+   checks to files. It checks out the **base** commit and revokes the read
+   token. A failure to confirm revocation stops the review.
 3. Codex (`gpt-6.1-sol` on Struct's Azure OpenAI) reviews the three-dot diff
    between the base and the PR. It runs read-only, with no network and no GitHub
    token.
@@ -33,8 +33,11 @@ The workflow checks current repository permissions even for organization members
 
 ## When the bot approves
 
-The bot posts an **APPROVE** review, and adds the `ai-approved` label, only when
-all of these hold:
+Use the workflow run in Actions to track progress. The reviewer posts its
+decision directly on the PR. It attempts to add the existing `ai-approved`
+label after approval. Only the review on the current revision is authoritative.
+
+The bot posts an **APPROVE** review when all these conditions hold.
 
 - no finding is a WARNING or ERROR (INFO notes ride along on the approval);
 - at most 1,000 lines changed (additions plus deletions; files inside any
@@ -89,12 +92,11 @@ A skipped PR job alone gives no evidence about package contents.
 - **Nothing from the PR is executed.** The job checks out the base branch, reads
   the PR as git objects, and installs or builds nothing. Codex loads its
   instruction files and config from the base branch, never from the PR.
-- **Minimal tokens.** The default workflow token is read-only. The App's
-  installation tokens are minted per run for this repository only, with
-  `contents: read`, so the job cannot push. The read token and the first write
-  token are revoked before Codex starts; the token that posts the review is
-  minted after Codex exits. The Azure OpenAI key stays in the Codex action's
-  proxy, which the reviewer cannot read.
+- **Minimal tokens.** The workflow uses a read-only default token and scopes
+  each App token to this repository. The only write request is for pull
+  requests after the model exits. Invalid model output produces a failure
+  notice without posting the raw response. The Azure OpenAI key stays in
+  the Codex action's proxy.
 - **Prompt injection is the remaining exposure.** The diff, description and
   comments are text the model reads, and anyone can write them. Crafted text
   could make the reviewer miss a problem, write a misleading summary, or post an
@@ -108,10 +110,9 @@ A skipped PR job alone gives no evidence about package contents.
 
 Organization secrets, shared with this repository:
 `PR_REVIEW_GH_APP_CLIENT_ID`, `PR_REVIEW_GH_APP_PRIVATE_KEY` (the review App)
-and `AZURE_OPENAI_KEY`. The App needs repository permissions Pull requests,
-Issues and Checks: write; Contents and Metadata: read. Contents: write is not
-needed here: it only makes an App's approval count toward the required review,
-and here a human code owner's approval is required anyway. The organization
+and `AZURE_OPENAI_KEY`. The App needs Pull requests write and read access to
+Contents, Metadata, Issues and Checks. No App token needs Contents, Issues
+or Checks write access. Keep the default Actions token read-only. The organization
 variable `PR_REVIEW_BOT` holds the App's login, for example
 `struct-review-monkey[bot]`; without it the workflow assumes
 `review-monkey[bot]`.
@@ -119,6 +120,7 @@ variable `PR_REVIEW_BOT` holds the App's login, for example
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/review` does nothing | Commenter not accepted, or the comment is not on a PR | Read the authorize job's notice |
-| "PR review failed" comment | Missing secret, Codex error or timeout (30 minutes) | Read the run log, fix, comment `/review` |
+| Setup stops before review | App permission, configuration or revocation failure | Inspect the failed Actions step and confirm the installation scope |
+| "PR review failed" comment | Codex error, malformed output or posting failure | Read the run log, fix, comment `/review` |
 | "The PR head moved" | A push landed while the review started | Comment `/review` again |
 | "Not approving: reviewed … but HEAD is now …" | A push landed during the review | Comment `/review` again |

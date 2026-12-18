@@ -117,7 +117,7 @@ function verifyWorkflowStructure() {
 
   // 5. Every Action `uses:` is pinned to a 40-hex commit SHA.
   const usesLines = [...workflow.matchAll(/^\s*uses:\s*(.+)$/gm)].map((m) => m[1].trim());
-  assert.ok(usesLines.length >= 10, `Expected pinned Action uses, found ${usesLines.length}`);
+  assert.ok(usesLines.length >= 7, `Expected pinned Action uses, found ${usesLines.length}`);
   for (const ref of usesLines) {
     assert.match(
       ref,
@@ -127,14 +127,20 @@ function verifyWorkflowStructure() {
     checks += 1;
   }
 
+  // No App write request until after inference. Only PR feedback can write.
+  const [before, after] = reviewJob.split('      - name: Mint write GitHub App token (posting)');
+  assert.ok(before.includes('      - name: Run Codex'));
+  assert.match(before, /Revoke the read-only App token[\s\S]*?test "\$status" = 204[\s\S]*?- name: Run Codex/);
+  assert.match(after, /steps.run_codex.outcome == 'success' \|\| steps.run_codex.outcome == 'failure'/);
+  assert.doesNotMatch(before, /permission-.*: write/);
+  assert.deepEqual(after.match(/permission-.*: write/g), ['permission-pull-requests: write']);
+  checks += 5;
+
   // 6. All embedded github-script steps parse cleanly.
   for (const name of [
     'Authorize the /review request',
-    'Add initial reaction',
-    'Start check run',
     'Post Codex feedback',
     'Handle failure',
-    'Finish check run',
   ]) {
     assert.equal(typeof step(name), 'function');
     checks += 1;
@@ -203,91 +209,6 @@ async function request(
   }
 }
 
-async function testLifecycleSteps() {
-  let count = 0;
-
-  // Add initial reaction — happy path.
-  {
-    const out = {};
-    const calls = [];
-    const core = {
-      info() {},
-      warning() {
-        calls.push('warning');
-      },
-      setOutput: (k, v) => (out[k] = v),
-    };
-    const github = {
-      rest: {
-        reactions: {
-          createForIssue: async (r) => {
-            assert.deepEqual(r, { ...repo, issue_number: 3, content: 'eyes' });
-            calls.push('eyes');
-            return { data: { id: 42 } };
-          },
-        },
-      },
-    };
-    await step('Add initial reaction')({ repo }, core, github, { env: { PR_NUMBER: '3' } });
-    assert.equal(out.reaction_id, 42);
-    assert.deepEqual(calls, ['eyes']);
-    count += 1;
-  }
-
-  // Add initial reaction — API failure warns without failing the job.
-  {
-    const out = {};
-    const warnings = [];
-    const core = {
-      info() {},
-      warning: (m) => warnings.push(m),
-      setOutput: (k, v) => (out[k] = v),
-    };
-    const github = {
-      rest: {
-        reactions: {
-          createForIssue: async () => {
-            throw new Error('rate limited');
-          },
-        },
-      },
-    };
-    await step('Add initial reaction')({ repo }, core, github, { env: { PR_NUMBER: '3' } });
-    assert.equal(out.reaction_id, undefined);
-    assert.equal(warnings.length, 1);
-    count += 1;
-  }
-
-  // Start check run — creates in_progress PR Review check on HEAD_SHA.
-  {
-    const out = {};
-    let created;
-    const core = { info() {}, setOutput: (k, v) => (out[k] = v) };
-    const github = {
-      rest: {
-        checks: {
-          create: async (r) => {
-            created = r;
-            return { data: { id: 99 } };
-          },
-        },
-      },
-    };
-    await step('Start check run')({ repo, runId: 11 }, core, github, { env: { HEAD_SHA: sha } });
-    assert.equal(out.check_run_id, 99);
-    assert.deepEqual(created, {
-      ...repo,
-      name: 'PR Review',
-      head_sha: sha,
-      status: 'in_progress',
-      details_url: 'https://github.com/company/plugin/actions/runs/11',
-    });
-    count += 1;
-  }
-
-  return count;
-}
-
 async function post(
   {
     access,
@@ -299,9 +220,7 @@ async function post(
     files,
     output = { summary: 'Reviewed', findings: [] },
     rawOutput,
-    codexFinalMessage = 'Raw fallback message',
-    reactionId = '',
-    createLabelStatus,
+    labelStatus,
     approveError,
     expectFailureStatus,
     assertResult,
@@ -309,7 +228,7 @@ async function post(
   expected,
 ) {
   const calls = [];
-  const recorded = { reviews: [], comments: [], checks: [] };
+  const recorded = { reviews: [], comments: [] };
   const context = { repo, runId: 11 };
   const core = { info() {}, warning() {}, error() {} };
   const proc = {
@@ -317,12 +236,8 @@ async function post(
     env: {
       PR_NUMBER: '3',
       HEAD_SHA: sha,
-      REACTION_ID: reactionId,
       MAX_AI_APPROVE_LINES: '1000',
       AI_APPROVED_LABEL: 'ai-approved',
-      CODEX_FINAL_MESSAGE: codexFinalMessage,
-      CHECK_RUN_ID: '4',
-      JOB_STATUS: 'success',
     },
   };
   const fixtureRequire = (name) => {
@@ -344,16 +259,6 @@ async function post(
   const github = {
     paginate: async () => prFiles,
     rest: {
-      reactions: {
-        deleteForIssue: async (r) => {
-          assert.equal(r.reaction_id, Number(reactionId));
-          calls.push('delete-eyes');
-        },
-        createForIssue: async (r) => {
-          calls.push(`react:${r.content}`);
-          return { data: { id: 2 } };
-        },
-      },
       repos: {
         getCollaboratorPermissionLevel: async ({ username }) => {
           assert.equal(username, prAuthor.login);
@@ -384,19 +289,9 @@ async function post(
           recorded.comments.push(r);
           calls.push(r.body.includes('review failed') ? 'failure notice' : 'comment');
         },
-        createLabel: async () => {
-          if (createLabelStatus) {
-            throw Object.assign(new Error('label error'), { status: createLabelStatus });
-          }
-          calls.push('label');
-        },
-        addLabels: async (r) => calls.push(...r.labels),
-      },
-      checks: {
-        update: async (r) => {
-          assert.equal(r.status, 'completed');
-          recorded.checks.push(r);
-          calls.push(r.conclusion);
+        addLabels: async (r) => {
+          if (labelStatus) throw Object.assign(new Error('label error'), { status: labelStatus });
+          calls.push(...r.labels);
         },
       },
     },
@@ -406,11 +301,13 @@ async function post(
     await run('Post Codex feedback');
     assert.equal(expectFailureStatus, undefined, 'Expected Post Codex feedback to fail');
   } catch (e) {
-    assert.equal(e.status, expectFailureStatus ?? 500);
-    proc.env.JOB_STATUS = 'failure';
+    if (rawOutput !== undefined) assert.match(e.message, /No structured review/);
+    else {
+      assert.notEqual(expectFailureStatus, undefined);
+      assert.equal(e.status, expectFailureStatus);
+    }
     await run('Handle failure');
   }
-  await run('Finish check run');
   assert.deepEqual(calls, expected);
   if (assertResult) assertResult(recorded);
 }
@@ -453,17 +350,12 @@ async function post(
   });
   console.log(`${requestCount} request cases passed`);
 
-  // Reaction & check-run lifecycle steps
-  const lifecycleCount = await testLifecycleSteps();
-  console.log(`${lifecycleCount} lifecycle step cases passed`);
-
-  // Posting, approval, failure and check-completion cases
   let postCount = 0;
   const runPost = async (opts, expected) => {
     await post(opts, expected);
     postCount += 1;
   };
-  const approval = ['APPROVE', 'label', 'ai-approved', 'success'];
+  const approval = ['APPROVE', 'ai-approved'];
 
   // Formerly trusted associations without current write permission never approve.
   for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
@@ -477,7 +369,7 @@ async function post(
             assert.match(comments[0].body, /GitHub User account and current write access/i);
           },
         },
-        ['permission', 'comment', 'success'],
+        ['permission', 'comment'],
       );
     }
   }
@@ -488,7 +380,7 @@ async function post(
   }
 
   // Missing pull.user fails closed without crashing.
-  await runPost({ pullUser: null }, ['comment', 'success']);
+  await runPost({ pullUser: null }, ['comment']);
 
   // Forks and same-repo bots skip permission lookup.
   await runPost(
@@ -498,10 +390,10 @@ async function post(
         assert.match(comments[0].body, /comes from a fork/i);
       },
     },
-    ['comment', 'success'],
+    ['comment'],
   );
-  await runPost({ fork: true, bot: true }, ['comment', 'success']);
-  await runPost({ bot: true }, ['comment', 'success']);
+  await runPost({ fork: true, bot: true }, ['comment']);
+  await runPost({ bot: true }, ['comment']);
 
   // Findings severity gating & inline/deferred comment handling.
   await runPost(
@@ -540,7 +432,7 @@ async function post(
           assert.equal(reviews[0].comments.length, 1);
         },
       },
-      ['permission', 'COMMENT', 'success'],
+      ['permission', 'COMMENT'],
     );
   }
   // Deferred WARNING outside diff hunk blocks approval; deferred INFO still approves.
@@ -556,7 +448,7 @@ async function post(
         assert.match(comments[0].body, /Additional Findings \(Could Not Be Attached Inline\)/);
       },
     },
-    ['permission', 'comment', 'success'],
+    ['permission', 'comment'],
   );
   await runPost(
     {
@@ -587,7 +479,7 @@ async function post(
         assert.equal(reviews[0].comments.length, 1);
       },
     },
-    ['permission', 'COMMENT', 'success'],
+    ['permission', 'COMMENT'],
   );
 
   // Diff size limits (1000 allowed, 1001 blocked, docs/ excluded).
@@ -606,7 +498,7 @@ async function post(
         assert.match(comments[0].body, /above the 1000-line limit/);
       },
     },
-    ['permission', 'comment', 'success'],
+    ['permission', 'comment'],
   );
   await runPost(
     {
@@ -628,15 +520,13 @@ async function post(
         assert.match(comments[0].body, /Not approving: reviewed/);
       },
     },
-    ['permission', 'comment', 'success'],
+    ['permission', 'comment'],
   );
 
-  // Existing label (422) is ignored; non-422 label error fails the run.
-  await runPost({ access: 'write', createLabelStatus: 422 }, ['permission', 'APPROVE', 'ai-approved', 'success']);
-  await runPost(
-    { access: 'write', createLabelStatus: 500, reactionId: '7', expectFailureStatus: 500 },
-    ['permission', 'APPROVE', 'delete-eyes', 'failure notice', 'failure'],
-  );
+  // A label failure must not duplicate or retract a submitted review.
+  for (const labelStatus of [403, 422, 500]) {
+    await runPost({ access: 'write', labelStatus }, ['permission', 'APPROVE']);
+  }
 
   // Approval policy errors (422 self-approval, 403 Actions not permitted) fall back to comment.
   await runPost(
@@ -644,44 +534,41 @@ async function post(
       access: 'write',
       approveError: { status: 422, message: 'Can not approve your own pull request' },
     },
-    ['permission', 'comment', 'success'],
+    ['permission', 'comment'],
   );
   await runPost(
     {
       access: 'write',
       approveError: { status: 403, message: 'GitHub Actions is not permitted to create or approve pull requests' },
     },
-    ['permission', 'comment', 'success'],
+    ['permission', 'comment'],
   );
 
-  // Missing or invalid codex-output.json falls back to raw output comment and updates reaction.
-  await runPost(
-    {
-      rawOutput: new Error('ENOENT'),
-      reactionId: '7',
+  // Missing or invalid output never posts a model transcript.
+  const malformed = [null, {}, { path: 'README.md', body: '  ' }, { body: 'warning' }];
+  for (const rawOutput of [
+    new Error('ENOENT'), 'unstructured response', '{"summary":"Missing findings"}',
+    ...malformed.map(item => JSON.stringify({ summary: 'Review', findings: [item] })),
+  ]) {
+    await runPost({
+      rawOutput,
       assertResult: ({ comments }) => {
-        assert.equal(comments[0].body, 'Raw fallback message');
+        assert.match(comments[0].body, /review failed/);
+        assert.doesNotMatch(comments[0].body, /unstructured response/);
       },
-    },
-    ['comment', 'delete-eyes', 'react:+1', 'success'],
-  );
+    }, ['failure notice']);
+  }
 
-  // Reaction updates on success and cleanup on permission API failure (500 and 403).
-  await runPost(
-    { access: 'write', reactionId: '7' },
-    ['permission', 'APPROVE', 'label', 'ai-approved', 'delete-eyes', 'react:+1', 'success'],
-  );
   for (const status of [403, 500]) {
     await runPost(
       {
         access: status,
-        reactionId: '7',
         expectFailureStatus: status,
         assertResult: ({ comments }) => {
           assert.match(comments[0].body, /actions\/runs\/11/);
         },
       },
-      ['permission', 'delete-eyes', 'failure notice', 'failure'],
+      ['permission', 'failure notice'],
     );
   }
 
