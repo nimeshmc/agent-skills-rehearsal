@@ -1,9 +1,7 @@
 # AI pull request review
 
 This repository has an AI reviewer, the **PR Review** workflow
-([`workflows/pr-review.yml`](./workflows/pr-review.yml)). It is the same reviewer
-Struct uses in its private monorepo, cut down and locked down for a public
-repository. It reads a pull request, posts findings as review comments, and
+([`workflows/pr-review.yml`](./workflows/pr-review.yml)). It reads a pull request, posts findings as review comments, and
 approves when it finds nothing that blocks. **It never replaces a human:** every
 path here is in [`CODEOWNERS`](./CODEOWNERS), so a listed maintainer must approve
 every PR before it can merge.
@@ -14,9 +12,10 @@ Start a comment on the PR's Conversation tab with `/review`. Add optional
 instructions after the command. Opening a PR or pushing a new commit does not
 start a review. Inline review comments and review bodies do not start one either.
 
-A human with current write, maintain or admin permission can request a review.
-For a PR from a fork, a human maintainer must request it. A bot can request
-review of a same-repository change. Dependabot and the review bot are excluded.
+A GitHub User account with write, maintain or admin permission can request a review.
+This applies to both branches and forks. GitHub Bot accounts cannot start reviews.
+Account type alone cannot distinguish manual activity from automation acting
+through a user account.
 The workflow checks current repository permissions even for organization members.
 
 ## What the reviewer does
@@ -41,8 +40,8 @@ all of these hold:
 - at most 1,000 lines changed (additions plus deletions; files inside any
   `docs/` folder do not count);
 - the PR's latest commit is still the one it reviewed;
-- the PR's branch is in this repository, and its author currently has write,
-  maintain or admin permission, or is a bot that pushed that branch.
+- the PR's branch is in this repository and its author has a GitHub User account with
+  write, maintain or admin permission.
 
 Otherwise it posts the same findings as a comment. A PR from a fork or from an
 author without current write access therefore never gets a bot approval, because
@@ -50,10 +49,8 @@ its content could have been written to steer the reviewer.
 
 **The bot's approval is never enough to merge.** The `main` ruleset requires a
 code-owner review, `CODEOWNERS` assigns every path to human maintainers, and
-GitHub never counts an App's approval as a code-owner review. The monorepo
-lists only sensitive paths in `CODEOWNERS` so the bot's approval counts for the
-rest; this repository keeps every path owned because everything in it ships to
-customers. The ruleset also dismisses approvals when new commits are pushed, and
+GitHub never counts an App's approval as a code-owner review.
+The ruleset also dismisses approvals when new commits are pushed, and
 requires every review conversation to be resolved before merge, so resolve the
 bot's INFO comments too.
 
@@ -68,12 +65,21 @@ shows credentials, tokens or real customer data. For changes to documentation,
 tests, comments or formatting only, write
 `Live verification: not needed — <reason>`.
 
-This repository has no CI. For workflow changes, run
+For workflow changes, run `python3 -I .github/tests/distribution.py` and
 `node .github/tests/review.cjs` locally and rehearse live GitHub event, token
 and App-posting behavior in an isolated public repository (see
 [`.github/releases/README.md`](./releases/README.md)). Live verification for a
 skill change is installing the skill in a coding agent, running the task it
 describes, and showing what the agent did.
+
+## Plugin validation
+
+[Plugin validation](./workflows/distribution.yml) checks the marketplace
+catalogs, manifests, MCP settings, packaged files, skill header and license.
+It runs on same-repository PRs, merge groups and pushes to main. Fork PRs
+skip the PR job. The queued merge must pass validation. Before enabling
+the workflow, follow the [repository controls](./releases/README.md#repository-controls-and-rehearsal).
+A skipped PR job alone gives no evidence about package contents.
 
 ## Safety in a public repository
 

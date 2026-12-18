@@ -55,13 +55,6 @@ jobs:
             if (!/^\/review(\s|$)/.test(comment.body)) {
               return decide(false, 'start a conversation comment with /review');
             }
-            if (comment.user.type === 'Bot') {
-              const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-              if (pull.head?.repo?.id !== context.payload.repository.id) {
-                return decide(false, 'a maintainer must request a review of an external PR');
-              }
-              return decide(true, 'bot request for a same-repository change', prNumber);
-            }
             if (comment.user.type !== 'User') return decide(false, 'expected a maintainer');
             let permission;
             try {
@@ -265,16 +258,13 @@ jobs:
       - name: Run Codex
         id: run_codex
         timeout-minutes: 30
-        # Same pin as village-chat/edgedive-monorepo: v1.12 hangs
+        # Stay on the reviewed revision while investigating v1.12 hangs
         # (openai/codex-action#150 / #169).
         uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1.11
         with:
-          # The Authorize job already decided who may run this; pass the
-          # commenter it accepted to the action's own access check. A bot gets
-          # here only on a same-repository branch.
+          # Authorization requires a User account with current write access or higher.
           allow-bots: false
-          allow-users: "${{ !endsWith(github.actor, '[bot]') && github.actor || '' }}"
-          allow-bot-users: "${{ endsWith(github.actor, '[bot]') && github.actor || '' }}"
+          allow-users: "${{ github.actor }}"
           # Org Azure OpenAI key. The action holds it in a proxy process the
           # reviewer cannot read (drop-sudo). The endpoint is reviewed code.
           openai-api-key: ${{ secrets.AZURE_OPENAI_KEY }}
@@ -336,9 +326,9 @@ jobs:
             contains it.
 
             **How this review bot works**
-            A human with current write, maintain or admin permission can request
+            A user with current write, maintain or admin permission can request
             this review by starting a PR conversation comment with `/review`.
-            Bots can request reviews only for same-repository changes. After you
+            The authorization step rejects Bot accounts on every branch. After you
             exit, a later step posts your JSON as a GitHub review. It APPROVEs
             when there are no WARNING or ERROR findings (INFO comments still
             approve and are posted on that review), unless the diff is over the
@@ -400,13 +390,10 @@ jobs:
             fetched from elsewhere; secrets, internal hostnames or real customer or
             tenant names; and claims about Struct that are not true.
 
-            This repository has no CI. For workflow changes,
-            `.github/tests/review.cjs` runs local mocked checks
-            (`node .github/tests/review.cjs`). There are no automated tests for
-            skills; review is the only automated check, so state in findings
-            what a human must try by hand (for example, install the skill in a
-            coding agent and run the described task) when a skill's behavior
-            changes.
+            Plugin validation checks the distribution files. Maintainers
+            can also run the workflow tests on a reviewed checkout. Describe
+            any remaining manual checks, including a clean installation when
+            a skill's behavior changes.
 
             **Live verification**
             A PR that changes behavior must show the change running for real, or
@@ -659,7 +646,7 @@ jobs:
           GITHUB_TOKEN: ''
 
       # Logs token usage and estimated cost to the run logs and job summary,
-      # not to the PR. Same method and rates as village-chat/edgedive-monorepo.
+      # separately from the public PR discussion.
       - name: Log token usage and cost
         if: always() && steps.run_codex.outcome != 'skipped'
         env:
@@ -1076,7 +1063,7 @@ jobs:
 
             // Public-repository rule: the bot approves only PRs whose head
             // branch is in this repository and whose author currently has
-            // write, maintain or admin access or is a bot on this repository.
+            // write, maintain or admin access as a GitHub User.
             // A PR from a fork or from an author without current write access
             // gets the same findings as a COMMENT, because its content could
             // have been written to steer the reviewer. Read fresh from the API,
@@ -1089,7 +1076,6 @@ jobs:
             const headRepo = pull.head && pull.head.repo && pull.head.repo.full_name;
             const sameRepo = Boolean(headRepo) &&
               String(headRepo).toLowerCase() === `${owner}/${repo}`.toLowerCase();
-            const authorIsBot = Boolean(pull.user && pull.user.type === 'Bot');
             // Check the author's current access independently of the requester.
             const authorHasWrite = async () => {
               if (!pull.user || !pull.user.login) return false;
@@ -1105,14 +1091,11 @@ jobs:
                 throw err;
               }
             };
-            const authorTrusted = sameRepo && (
-              authorIsBot ||
-              await authorHasWrite()
-            );
+            const authorTrusted = sameRepo && pull.user?.type === 'User' && await authorHasWrite();
 
             if (canApprove && !authorTrusted) {
               await postCommentReview(
-                `${reviewBody}\n\n----\n\nNo blocking findings, but this PR ${sameRepo ? 'is from an author without current write access' : 'comes from a fork'}, so the bot does not approve it. A maintainer must review and approve it.`
+                `${reviewBody}\n\n----\n\nNo blocking findings, but this PR ${sameRepo ? 'needs an author with a GitHub User account and current write access' : 'comes from a fork'}, so the bot does not approve it. A maintainer must review and approve it.`
               );
             } else if (canApprove && tooBig) {
               await postCommentReview(

@@ -150,12 +150,10 @@ async function request(
     body = '/review now',
     permission = 'write',
     pr = true,
-    head = 2,
     status,
-    pullStatus,
   },
   expected,
-  { expectPermissionLookup, expectPullLookup } = {},
+  { expectPermissionLookup } = {},
 ) {
   const context = {
     repo,
@@ -167,7 +165,7 @@ async function request(
   };
   const out = {};
   const logs = { info: [], notice: [] };
-  const apiCalls = { pull: 0, permission: 0 };
+  const apiCalls = { permission: 0 };
   const core = {
     notice: (m) => logs.notice.push(m),
     info: (m) => logs.info.push(m),
@@ -176,12 +174,7 @@ async function request(
   const github = {
     rest: {
       pulls: {
-        get: async (args) => {
-          apiCalls.pull += 1;
-          assert.deepEqual(args, { ...repo, pull_number: 3 });
-          if (pullStatus) throw Object.assign(new Error('pulls.get failed'), { status: pullStatus });
-          return { data: { head: { repo: head ? { id: head } : null } } };
-        },
+        get: async () => { throw new Error('Authorization must not read the PR'); },
       },
       repos: {
         getCollaboratorPermissionLevel: async (args) => {
@@ -207,9 +200,6 @@ async function request(
   }
   if (expectPermissionLookup !== undefined) {
     assert.equal(apiCalls.permission, expectPermissionLookup ? 1 : 0);
-  }
-  if (expectPullLookup !== undefined) {
-    assert.equal(apiCalls.pull, expectPullLookup ? 1 : 0);
   }
 }
 
@@ -436,37 +426,31 @@ async function post(
     requestCount += 1;
   };
   for (const permission of ['write', 'maintain', 'admin']) {
-    await runRequest({ permission }, true, { expectPermissionLookup: true, expectPullLookup: false });
+    await runRequest({ permission }, true, { expectPermissionLookup: true });
   }
   for (const permission of ['read', 'none', 'triage']) {
-    await runRequest({ permission }, false, { expectPermissionLookup: true, expectPullLookup: false });
+    await runRequest({ permission }, false, { expectPermissionLookup: true });
   }
   for (const body of ['/review', '/review now', '/review\ncheck this', '/review\tcheck']) {
-    await runRequest({ body, head: 1 }, true, { expectPermissionLookup: true, expectPullLookup: false });
+    await runRequest({ body }, true, { expectPermissionLookup: true });
   }
   for (const body of ['please /review', ' /review', '/reviewer', '']) {
-    await runRequest({ body }, false, { expectPermissionLookup: false, expectPullLookup: false });
+    await runRequest({ body }, false, { expectPermissionLookup: false });
   }
-  await runRequest({ pr: false }, false, { expectPermissionLookup: false, expectPullLookup: false });
-  await runRequest({ type: 'Organization' }, false, { expectPermissionLookup: false, expectPullLookup: false });
-  await runRequest({ status: 404 }, false, { expectPermissionLookup: true, expectPullLookup: false });
+  await runRequest({ pr: false }, false, { expectPermissionLookup: false });
+  await runRequest({ type: 'Organization' }, false, { expectPermissionLookup: false });
+  await runRequest({ status: 404 }, false, { expectPermissionLookup: true });
   for (const status of [403, 500]) {
     await assert.rejects(request({ status }, false), (e) => e.status === status);
     requestCount += 1;
   }
-  await runRequest({ type: 'Bot' }, false, { expectPermissionLookup: false, expectPullLookup: true });
-  await runRequest({ type: 'Bot', head: null }, false, { expectPermissionLookup: false, expectPullLookup: true });
-  await runRequest({ type: 'Bot', head: 1 }, true, { expectPermissionLookup: false, expectPullLookup: true });
-  await runRequest({ type: 'Bot', head: 1, login: 'dependabot[bot]' }, false, {
+  await runRequest({ type: 'Bot' }, false, { expectPermissionLookup: false });
+  await runRequest({ type: 'Bot', login: 'dependabot[bot]' }, false, {
     expectPermissionLookup: false,
-    expectPullLookup: false,
   });
-  await runRequest({ type: 'Bot', head: 1, login: 'example[bot]' }, false, {
+  await runRequest({ type: 'Bot', login: 'example[bot]' }, false, {
     expectPermissionLookup: false,
-    expectPullLookup: false,
   });
-  await assert.rejects(request({ type: 'Bot', pullStatus: 500 }, false), (e) => e.status === 500);
-  requestCount += 1;
   console.log(`${requestCount} request cases passed`);
 
   // Reaction & check-run lifecycle steps
@@ -490,7 +474,7 @@ async function post(
           association,
           assertResult: ({ comments }) => {
             assert.equal(comments.length, 1);
-            assert.match(comments[0].body, /author without current write access/i);
+            assert.match(comments[0].body, /GitHub User account and current write access/i);
           },
         },
         ['permission', 'comment', 'success'],
@@ -517,7 +501,7 @@ async function post(
     ['comment', 'success'],
   );
   await runPost({ fork: true, bot: true }, ['comment', 'success']);
-  await runPost({ bot: true }, approval);
+  await runPost({ bot: true }, ['comment', 'success']);
 
   // Findings severity gating & inline/deferred comment handling.
   await runPost(
