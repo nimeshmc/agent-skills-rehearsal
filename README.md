@@ -82,3 +82,5 @@ https://struct.ai/help. A published version never changes: `python/v1/` and `pyt
 command that names its URL and SHA-256 keeps working, and each new version gets its own directory.
 
 <!-- rehearsal case B: harmless README tweak -->
+
+<!-- rehearsal case D: fork valid README tweak -->
