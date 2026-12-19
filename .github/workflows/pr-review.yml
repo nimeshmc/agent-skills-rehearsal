@@ -345,7 +345,7 @@ jobs:
               SHA (`in_progress` while running, `success` when feedback is
               posted, or `failure` / `cancelled` when that SHA was not
               reviewed).
-            - Failed runs also post a failure comment rather than a review.
+            - Failures after Codex starts may post a failure comment.
 
             Look at this PR's conversation, that App's prior reviews, and those
             checks, then review the current PR with that understanding: a prior
