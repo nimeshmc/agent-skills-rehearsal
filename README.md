@@ -80,3 +80,5 @@ which also explain each verdict and the options (`--reported`, `--service-teleme
 Struct tests this file before publishing it here unchanged; report problems at
 https://struct.ai/help. A published version never changes: `python/v1/` and `python/v2/` stay as published, so a
 command that names its URL and SHA-256 keeps working, and each new version gets its own directory.
+
+<!-- rehearsal case B: harmless README tweak -->
