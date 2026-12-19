@@ -63,6 +63,27 @@ class DistributionTests(unittest.TestCase):
                     path.write_text(original.replace(old, new, 1))
                     run(message)
                     path.write_text(original)
+            skill_file = plugin / 'skills/struct-observability/SKILL.md'
+            skill_original = skill_file.read_text()
+            desc_line = next(line for line in skill_original.splitlines() if line.startswith('description: '))
+            for bad_desc in [
+                '[',
+                '{',
+                'foo: bar',
+                'text # comment',
+                'null',
+                '~',
+                'true',
+                '123',
+                '3.14',
+                '{}',
+                '[]',
+                '"unterminated',
+            ]:
+                with self.subTest(description=bad_desc):
+                    skill_file.write_text(skill_original.replace(desc_line, f'description: {bad_desc}', 1))
+                    run('frontmatter')
+                    skill_file.write_text(skill_original)
             extra = plugin / 'extra.json'
             extra.write_text('{}')
             run('plugin file list')

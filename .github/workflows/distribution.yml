@@ -99,8 +99,28 @@ jobs:
               require(read(root / path) == {'mcpServers': {'struct': server}}, 'Unexpected MCP configuration')
 
           header, separator, body = (root / skill).read_text('utf-8').partition('\n---\n')
-          require(separator and body.strip() and re.fullmatch(
-              r'---\nname: struct-observability\ndescription: \S[^\n]*', header), 'Check skill frontmatter')
+          match = re.fullmatch(r'---\nname: struct-observability\ndescription: (\S[^\n]*)', header)
+          require(separator and body.strip() and match, 'Check skill frontmatter')
+          desc = match.group(1)
+          scalar = desc.rstrip(' \t')
+          # Validate an unquoted YAML plain string scalar without external dependencies.
+          yaml_non_string = re.fullmatch(
+              r'~|null|true|false|yes|no|on|off|y|n|[+-]?\.(?:inf|nan)'
+              r'|[+-]?(?:0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)'
+              r'|[+-]?(?:[0-9][0-9_]*\.[0-9_]*|\.[0-9_]+)(?:e[+-]?[0-9]+)?'
+              r'|[+-]?[0-9][0-9_]*e[+-]?[0-9]+'
+              r'|[+-]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9]*)?'
+              r'|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[t ][0-9]{2}:[0-9]{2}:[0-9]{2}.*)?',
+              scalar,
+              re.IGNORECASE,
+          )
+          require(
+              desc[0] not in '[]{},#&*!|>\'"%@`:'
+              and not re.match(r'^[-?](?:\s|$)', desc)
+              and not re.search(r':(?:\s|$)|[ \t]#|[\x00-\x1f\x7f]', desc)
+              and not yaml_non_string,
+              'Check skill frontmatter',
+          )
           notice = Path('LICENSE').read_bytes()
           require(notice.startswith(b'MIT License') and (root / 'LICENSE').read_bytes() == notice,
                   'Include the project MIT notice')
