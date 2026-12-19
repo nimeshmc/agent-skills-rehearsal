@@ -49,8 +49,8 @@ function evaluateAuthorizeGate(expr, { actor, reviewBotVar = '', isPr, body }) {
     .filter(Boolean);
   assert.equal(clauses.length, 4, `Unexpected authorize.if clauses: ${expr}`);
   for (const clause of clauses) {
-    if (clause === "github.actor != (vars.PR_REVIEW_BOT || 'review-monkey[bot]')") {
-      if (!(actor !== (reviewBotVar || 'review-monkey[bot]'))) return false;
+    if (clause === "github.actor != (vars.PR_REVIEW_BOT || 'struct-review[bot]')") {
+      if (!(actor !== (reviewBotVar || 'struct-review[bot]'))) return false;
     } else if (clause === "github.actor != 'dependabot[bot]'") {
       if (!(actor !== 'dependabot[bot]')) return false;
     } else if (clause === 'github.event.issue.pull_request') {
@@ -83,7 +83,11 @@ function verifyWorkflowStructure() {
   const authorizeJob = jobBlock('authorize');
   assert.match(authorizeJob, /\n    permissions:\n      pull-requests: read\n    outputs:\n/);
   assert.equal(authorizeJob.includes('secrets.'), false, 'authorize job must not reference secrets');
-  checks += 2;
+  assert.match(
+    authorizeJob,
+    /REVIEW_BOT: \$\{\{ vars\.PR_REVIEW_BOT \|\| 'struct-review\[bot\]' \}\}/,
+  );
+  checks += 3;
 
   // 3. Authorize job `if:` gate matches expected clauses and filters requests properly.
   const ifMatch = authorizeJob.match(/^    if: \|\n((?:      .*\n)+)/m);
@@ -97,9 +101,9 @@ function verifyWorkflowStructure() {
     [{ actor: 'alex', isPr: true, body: ' /review' }, false],
     [{ actor: 'alex', isPr: false, body: '/review' }, false],
     [{ actor: 'dependabot[bot]', isPr: true, body: '/review' }, false],
-    [{ actor: 'review-monkey[bot]', isPr: true, body: '/review' }, false],
-    [{ actor: 'struct-review[bot]', reviewBotVar: 'struct-review[bot]', isPr: true, body: '/review' }, false],
-    [{ actor: 'review-monkey[bot]', reviewBotVar: 'struct-review[bot]', isPr: true, body: '/review' }, true],
+    [{ actor: 'struct-review[bot]', isPr: true, body: '/review' }, false],
+    [{ actor: 'custom-review[bot]', reviewBotVar: 'custom-review[bot]', isPr: true, body: '/review' }, false],
+    [{ actor: 'struct-review[bot]', reviewBotVar: 'custom-review[bot]', isPr: true, body: '/review' }, true],
   ];
   for (const [input, expected] of gateCases) {
     assert.equal(evaluateAuthorizeGate(authorizeIf, input), expected);

@@ -28,7 +28,7 @@ The workflow checks current repository permissions even for organization members
    between the base and the PR. It runs read-only, with no network and no GitHub
    token.
 4. A final step posts the result as the review App
-   (`review-monkey[bot]`). Each finding starts with ℹ️ **INFO**, ⚠️ **WARNING**
+   (`struct-review[bot]`). Each finding starts with ℹ️ **INFO**, ⚠️ **WARNING**
    or ❌ **ERROR**.
 
 ## When the bot approves
@@ -112,10 +112,9 @@ Organization secrets, shared with this repository:
 `PR_REVIEW_GH_APP_CLIENT_ID`, `PR_REVIEW_GH_APP_PRIVATE_KEY` (the review App)
 and `AZURE_OPENAI_KEY`. The App needs Pull requests write and read access to
 Contents, Metadata, Issues and Checks. No App token needs Contents, Issues
-or Checks write access. Keep the default Actions token read-only. The organization
-variable `PR_REVIEW_BOT` holds the App's login, for example
-`struct-review-monkey[bot]`; without it the workflow assumes
-`review-monkey[bot]`.
+or Checks write access. Keep the default Actions token read-only. Without the
+organization variable `PR_REVIEW_BOT`, the workflow assumes the review App's
+login is `struct-review[bot]`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
