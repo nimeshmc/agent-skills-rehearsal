@@ -75,7 +75,9 @@ jobs:
     # Backstop only. Codex has its own 30m timeout so posting and cleanup
     # still run if the reviewer hangs.
     timeout-minutes: 40
-    # Keep checkout and action access read-only. Only feedback needs PR writes.
+    # Keep checkout and action access read-only. Short-lived App tokens handle
+    # check runs (`checks: write`) and PR feedback (`pull-requests: write`)
+    # outside inference.
     permissions:
       contents: read
       pull-requests: read
@@ -97,8 +99,9 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      # Revoke the read-only App token before model inference. Request write
-      # permission for feedback only after the reviewer has finished.
+      # Revoke all pre-review App tokens before model inference so Codex never
+      # has a valid GitHub token. Mint short-lived write tokens only in the
+      # trusted check and posting steps outside inference.
       - name: Mint read-only GitHub App token
         id: review-gh-read
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -167,17 +170,59 @@ jobs:
             exit 1
           fi
 
-      - name: Revoke the read-only App token before review
-        if: always() && steps.review-gh-read.outputs.token
+      # Comment triggers run on the default branch, so Actions attaches no job
+      # check to the PR head. Mint a short-lived `checks: write`-only token to
+      # open the App-owned `PR Review` check on the head SHA, then revoke it
+      # alongside the read token before Codex starts.
+      - name: Mint checks write GitHub App token (start)
+        id: review-gh-checks-start
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PR_REVIEW_GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PR_REVIEW_GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          skip-token-revoke: true
+          permission-checks: write
+
+      - name: Start check run
+        id: check
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+        with:
+          github-token: ${{ steps.review-gh-checks-start.outputs.token }}
+          script: |
+            const { data } = await github.rest.checks.create({
+              ...context.repo,
+              name: 'PR Review',
+              head_sha: process.env.HEAD_SHA,
+              status: 'in_progress',
+              details_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+            core.setOutput('check_run_id', data.id);
+            core.info(`Created check run ${data.id} on ${process.env.HEAD_SHA}`);
+
+      - name: Revoke pre-review App tokens before inference
+        if: always() && (steps.review-gh-read.outputs.token || steps.review-gh-checks-start.outputs.token)
         env:
           READ_TOKEN: ${{ steps.review-gh-read.outputs.token }}
+          CHECKS_START_TOKEN: ${{ steps.review-gh-checks-start.outputs.token }}
         run: |
           set -euo pipefail
-          status="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X DELETE \
-            -H "Authorization: Bearer $READ_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/installation/token)"
-          test "$status" = 204
+          failed=0
+          for token in "$READ_TOKEN" "$CHECKS_START_TOKEN"; do
+            [ -n "$token" ] || continue
+            status="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/installation/token || true)"
+            if [ "$status" != 204 ]; then
+              echo "::error::Failed to revoke pre-review App token (HTTP ${status:-000})"
+              failed=1
+            fi
+          done
+          test "$failed" = 0
 
       - name: Validate Azure OpenAI configuration
         env:
@@ -296,14 +341,18 @@ jobs:
             - Reviews (including APPROVE) and comments are posted by the review
               App, whose login is `struct-review[bot]` unless this repository
               configured a different `PR_REVIEW_BOT`.
-            - Failed runs post a failure comment rather than a review.
+            - Each run creates an App-owned check named `PR Review` on the head
+              SHA (`in_progress` while running, `success` when feedback is
+              posted, or `failure` / `cancelled` when that SHA was not
+              reviewed).
+            - Failed runs also post a failure comment rather than a review.
 
-            Look at this PR's conversation, that App's prior reviews, and the
-            checks on the head SHA, then review the current PR with that
-            understanding: a prior pass may exist, the head may have moved, and
-            a failure notice is not a review. Other bots and humans are other
-            reviewers, not you. Decide what still needs eyes against the current
-            three-dot diff.
+            Look at this PR's conversation, that App's prior reviews, and those
+            checks, then review the current PR with that understanding: a prior
+            pass may exist, the head may have moved, and a failed or cancelled
+            check is not a review. Other bots and humans are other reviewers,
+            not you. Decide what still needs eyes against the current three-dot
+            diff.
 
             Read the PR title, description, and the discussion in PR comments
             (including inline review threads) to understand what has been done so
@@ -1038,3 +1087,46 @@ jobs:
             } catch (err) {
               core.error(`Failed to post failure comment: ${err.message}`);
             }
+
+      # Close out the App-owned `PR Review` check with a dedicated short-lived
+      # `checks: write` token, including when the run fails or is cancelled.
+      - name: Mint checks write GitHub App token (finish)
+        id: review-gh-checks-finish
+        if: always() && steps.check.outputs.check_run_id
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PR_REVIEW_GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PR_REVIEW_GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: write
+
+      - name: Finish check run
+        if: always() && steps.check.outputs.check_run_id && steps.review-gh-checks-finish.outputs.token
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          CHECK_RUN_ID: ${{ steps.check.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+        with:
+          github-token: ${{ steps.review-gh-checks-finish.outputs.token }}
+          script: |
+            const conclusion = process.env.JOB_STATUS === 'success'
+              ? 'success'
+              : process.env.JOB_STATUS === 'cancelled'
+                ? 'cancelled'
+                : 'failure';
+            await github.rest.checks.update({
+              ...context.repo,
+              check_run_id: Number(process.env.CHECK_RUN_ID),
+              status: 'completed',
+              conclusion,
+              output: {
+                title: `PR review ${conclusion}`,
+                summary: conclusion === 'success'
+                  ? 'PR review completed and feedback posted.'
+                  : conclusion === 'cancelled'
+                    ? 'PR review was cancelled — see the workflow logs.'
+                    : 'PR review failed — see the workflow logs.',
+              },
+            });
+            core.info(`Check run ${process.env.CHECK_RUN_ID} -> ${conclusion}`);

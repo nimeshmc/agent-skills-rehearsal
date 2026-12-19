@@ -58,11 +58,15 @@ dedicated test GitHub App (keeping `authorize` free of review secrets):
      unsupported requests never mint App tokens.
    - Live `getCollaboratorPermissionLevel` calls succeed with both the
      `authorize` job token and the posting App token.
-   - Accepted runs execute the pinned Actions, post feedback on the reviewed
-     head SHA, and complete the `PR Review` workflow successfully.
-   - The read token is revoked before inference. Only the posting token
-     requests a write scope (Pull requests). Verify a failed revocation stops
-     the review and a malformed response never appears as a raw comment.
+   - Accepted runs execute the pinned Actions, open and complete the
+     `PR Review` check on the reviewed head SHA with `success`, and post
+     feedback on the PR.
+   - All pre-review App tokens (the read token and the `checks: write` start
+     token) are revoked with HTTP 204 before inference. Write tokens are split
+     by scope (`checks: write` for check runs, `pull-requests: write` for
+     posting) and minted only outside inference. Verify a failed revocation
+     stops the review, cancelled/failed runs still complete the check run, and
+     a malformed response never appears as a raw comment.
    - Zero-blocking-finding runs post `APPROVE` only for
      same-repository PRs whose author has current write/maintain/admin access
      and has a GitHub User account. Forks, bots and authors without write access receive

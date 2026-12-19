@@ -121,7 +121,7 @@ function verifyWorkflowStructure() {
 
   // 5. Every Action `uses:` is pinned to a 40-hex commit SHA.
   const usesLines = [...workflow.matchAll(/^\s*uses:\s*(.+)$/gm)].map((m) => m[1].trim());
-  assert.ok(usesLines.length >= 7, `Expected pinned Action uses, found ${usesLines.length}`);
+  assert.ok(usesLines.length >= 11, `Expected pinned Action uses, found ${usesLines.length}`);
   for (const ref of usesLines) {
     assert.match(
       ref,
@@ -131,20 +131,51 @@ function verifyWorkflowStructure() {
     checks += 1;
   }
 
-  // No App write request until after inference. Only PR feedback can write.
-  const [before, after] = reviewJob.split('      - name: Mint write GitHub App token (posting)');
-  assert.ok(before.includes('      - name: Run Codex'));
-  assert.match(before, /Revoke the read-only App token[\s\S]*?test "\$status" = 204[\s\S]*?- name: Run Codex/);
-  assert.match(after, /steps.run_codex.outcome == 'success' \|\| steps.run_codex.outcome == 'failure'/);
-  assert.doesNotMatch(before, /permission-.*: write/);
-  assert.deepEqual(after.match(/permission-.*: write/g), ['permission-pull-requests: write']);
-  checks += 5;
+  // 6. Token scoping and pre-inference revocation invariants:
+  //    - Before Codex: only `checks: write` (for Start check run) is minted as a
+  //      write token, and both pre-review tokens are strictly revoked (HTTP 204)
+  //      before inference starts.
+  //    - During Codex: no GitHub token is passed.
+  //    - After Codex: `pull-requests: write` is isolated to posting/failure steps
+  //      and `checks: write` is isolated to finishing the check run.
+  const [beforeCodex, codexAndAfter] = reviewJob.split('      - name: Run Codex');
+  assert.ok(codexAndAfter, 'Missing Run Codex step');
+  const [codexBlock, afterCodex] = codexAndAfter.split('      - name: Mint write GitHub App token (posting)');
+  assert.ok(afterCodex, 'Missing Mint write GitHub App token (posting) step');
 
-  // 6. All embedded github-script steps parse cleanly.
+  assert.deepEqual(beforeCodex.match(/permission-.*: write/g), ['permission-checks: write']);
+  assert.match(
+    beforeCodex,
+    /id: review-gh-checks-start[\s\S]*?skip-token-revoke: true[\s\S]*?permission-checks: write[\s\S]*?- name: Start check run[\s\S]*?github-token: \$\{\{ steps\.review-gh-checks-start\.outputs\.token \}\}/,
+  );
+  assert.match(
+    beforeCodex,
+    /Revoke pre-review App tokens before inference[\s\S]*?steps\.review-gh-read\.outputs\.token \|\| steps\.review-gh-checks-start\.outputs\.token[\s\S]*?READ_TOKEN: \$\{\{ steps\.review-gh-read\.outputs\.token \}\}[\s\S]*?CHECKS_START_TOKEN: \$\{\{ steps\.review-gh-checks-start\.outputs\.token \}\}[\s\S]*?"\$status" != 204[\s\S]*?test "\$failed" = 0/,
+  );
+  assert.doesNotMatch(codexBlock, /permission-.*: write/);
+  assert.match(codexBlock, /GH_TOKEN: ''\n\s+GITHUB_TOKEN: ''/);
+  assert.match(codexBlock, /`struct-review\[bot\]`/);
+  assert.match(codexBlock, /App-owned check named `PR Review`/);
+  assert.doesNotMatch(workflow, /review-monkey\[bot\]/);
+  assert.match(afterCodex, /steps\.run_codex\.outcome == 'success' \|\| steps\.run_codex\.outcome == 'failure'/);
+  assert.deepEqual(
+    afterCodex.match(/permission-.*: write/g),
+    ['permission-pull-requests: write', 'permission-checks: write'],
+  );
+  assert.match(
+    afterCodex,
+    /id: review-gh-checks-finish\n\s+if: always\(\) && steps\.check\.outputs\.check_run_id[\s\S]*?permission-checks: write[\s\S]*?- name: Finish check run\n\s+if: always\(\) && steps\.check\.outputs\.check_run_id && steps\.review-gh-checks-finish\.outputs\.token[\s\S]*?github-token: \$\{\{ steps\.review-gh-checks-finish\.outputs\.token \}\}/,
+  );
+  assert.doesNotMatch(workflow, /permission-(?:contents|issues): write/);
+  checks += 14;
+
+  // 7. All embedded github-script steps parse cleanly.
   for (const name of [
     'Authorize the /review request',
+    'Start check run',
     'Post Codex feedback',
     'Handle failure',
+    'Finish check run',
   ]) {
     assert.equal(typeof step(name), 'function');
     checks += 1;
@@ -213,6 +244,67 @@ async function request(
   }
 }
 
+async function testCheckRunSteps() {
+  let count = 0;
+
+  // Start check run — creates in_progress PR Review check on HEAD_SHA.
+  {
+    const out = {};
+    let created;
+    const core = { info() {}, setOutput: (k, v) => (out[k] = v) };
+    const github = {
+      rest: {
+        checks: {
+          create: async (r) => {
+            created = r;
+            return { data: { id: 99 } };
+          },
+        },
+      },
+    };
+    await step('Start check run')({ repo, runId: 11 }, core, github, { env: { HEAD_SHA: sha } });
+    assert.equal(out.check_run_id, 99);
+    assert.deepEqual(created, {
+      ...repo,
+      name: 'PR Review',
+      head_sha: sha,
+      status: 'in_progress',
+      details_url: 'https://github.com/company/plugin/actions/runs/11',
+    });
+    count += 1;
+  }
+
+  // Finish check run — maps success, failure, and cancelled job statuses.
+  for (const [jobStatus, expectedConclusion, summaryPattern] of [
+    ['success', 'success', /completed and feedback posted/],
+    ['failure', 'failure', /failed/],
+    ['cancelled', 'cancelled', /cancelled/],
+  ]) {
+    let updated;
+    const core = { info() {} };
+    const github = {
+      rest: {
+        checks: {
+          update: async (r) => {
+            updated = r;
+          },
+        },
+      },
+    };
+    await step('Finish check run')({ repo, runId: 11 }, core, github, {
+      env: { CHECK_RUN_ID: '99', JOB_STATUS: jobStatus },
+    });
+    assert.equal(updated.check_run_id, 99);
+    assert.equal(updated.status, 'completed');
+    assert.equal(updated.conclusion, expectedConclusion);
+    assert.equal(updated.output.title, `PR review ${expectedConclusion}`);
+    assert.match(updated.output.summary, summaryPattern);
+    count += 1;
+  }
+
+  return count;
+}
+
 async function post(
   {
     access,
@@ -232,7 +324,7 @@ async function post(
   expected,
 ) {
   const calls = [];
-  const recorded = { reviews: [], comments: [] };
+  const recorded = { reviews: [], comments: [], checks: [] };
   const context = { repo, runId: 11 };
   const core = { info() {}, warning() {}, error() {} };
   const proc = {
@@ -242,6 +334,8 @@ async function post(
       HEAD_SHA: sha,
       MAX_AI_APPROVE_LINES: '1000',
       AI_APPROVED_LABEL: 'ai-approved',
+      CHECK_RUN_ID: '4',
+      JOB_STATUS: 'success',
     },
   };
   const fixtureRequire = (name) => {
@@ -298,6 +392,14 @@ async function post(
           calls.push(...r.labels);
         },
       },
+      checks: {
+        update: async (r) => {
+          assert.equal(r.check_run_id, 4);
+          assert.equal(r.status, 'completed');
+          recorded.checks.push(r);
+          calls.push(r.conclusion);
+        },
+      },
     },
   };
   const run = (name) => step(name)(context, core, github, proc, fixtureRequire);
@@ -310,8 +412,10 @@ async function post(
       assert.notEqual(expectFailureStatus, undefined);
       assert.equal(e.status, expectFailureStatus);
     }
+    proc.env.JOB_STATUS = 'failure';
     await run('Handle failure');
   }
+  await run('Finish check run');
   assert.deepEqual(calls, expected);
   if (assertResult) assertResult(recorded);
 }
@@ -354,12 +458,16 @@ async function post(
   });
   console.log(`${requestCount} request cases passed`);
 
+  // Check-run lifecycle steps
+  const checkRunCount = await testCheckRunSteps();
+  console.log(`${checkRunCount} check-run cases passed`);
+
   let postCount = 0;
   const runPost = async (opts, expected) => {
     await post(opts, expected);
     postCount += 1;
   };
-  const approval = ['APPROVE', 'ai-approved'];
+  const approval = ['APPROVE', 'ai-approved', 'success'];
 
   // Formerly trusted associations without current write permission never approve.
   for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
@@ -373,7 +481,7 @@ async function post(
             assert.match(comments[0].body, /GitHub User account and current write access/i);
           },
         },
-        ['permission', 'comment'],
+        ['permission', 'comment', 'success'],
       );
     }
   }
@@ -384,7 +492,7 @@ async function post(
   }
 
   // Missing pull.user fails closed without crashing.
-  await runPost({ pullUser: null }, ['comment']);
+  await runPost({ pullUser: null }, ['comment', 'success']);
 
   // Forks and same-repo bots skip permission lookup.
   await runPost(
@@ -394,10 +502,10 @@ async function post(
         assert.match(comments[0].body, /comes from a fork/i);
       },
     },
-    ['comment'],
+    ['comment', 'success'],
   );
-  await runPost({ fork: true, bot: true }, ['comment']);
-  await runPost({ bot: true }, ['comment']);
+  await runPost({ fork: true, bot: true }, ['comment', 'success']);
+  await runPost({ bot: true }, ['comment', 'success']);
 
   // Findings severity gating & inline/deferred comment handling.
   await runPost(
@@ -436,7 +544,7 @@ async function post(
           assert.equal(reviews[0].comments.length, 1);
         },
       },
-      ['permission', 'COMMENT'],
+      ['permission', 'COMMENT', 'success'],
     );
   }
   // Deferred WARNING outside diff hunk blocks approval; deferred INFO still approves.
@@ -452,7 +560,7 @@ async function post(
         assert.match(comments[0].body, /Additional Findings \(Could Not Be Attached Inline\)/);
       },
     },
-    ['permission', 'comment'],
+    ['permission', 'comment', 'success'],
   );
   await runPost(
     {
@@ -483,7 +591,7 @@ async function post(
         assert.equal(reviews[0].comments.length, 1);
       },
     },
-    ['permission', 'COMMENT'],
+    ['permission', 'COMMENT', 'success'],
   );
 
   // Diff size limits (1000 allowed, 1001 blocked, docs/ excluded).
@@ -502,7 +610,7 @@ async function post(
         assert.match(comments[0].body, /above the 1000-line limit/);
       },
     },
-    ['permission', 'comment'],
+    ['permission', 'comment', 'success'],
   );
   await runPost(
     {
@@ -524,12 +632,12 @@ async function post(
         assert.match(comments[0].body, /Not approving: reviewed/);
       },
     },
-    ['permission', 'comment'],
+    ['permission', 'comment', 'success'],
   );
 
   // A label failure must not duplicate or retract a submitted review.
   for (const labelStatus of [403, 422, 500]) {
-    await runPost({ access: 'write', labelStatus }, ['permission', 'APPROVE']);
+    await runPost({ access: 'write', labelStatus }, ['permission', 'APPROVE', 'success']);
   }
 
   // Approval policy errors (422 self-approval, 403 Actions not permitted) fall back to comment.
@@ -538,14 +646,14 @@ async function post(
       access: 'write',
       approveError: { status: 422, message: 'Can not approve your own pull request' },
     },
-    ['permission', 'comment'],
+    ['permission', 'comment', 'success'],
   );
   await runPost(
     {
       access: 'write',
       approveError: { status: 403, message: 'GitHub Actions is not permitted to create or approve pull requests' },
     },
-    ['permission', 'comment'],
+    ['permission', 'comment', 'success'],
   );
 
   // Missing or invalid output never posts a model transcript.
@@ -560,7 +668,7 @@ async function post(
         assert.match(comments[0].body, /review failed/);
         assert.doesNotMatch(comments[0].body, /unstructured response/);
       },
-    }, ['failure notice']);
+    }, ['failure notice', 'failure']);
   }
 
   for (const status of [403, 500]) {
@@ -572,7 +680,7 @@ async function post(
           assert.match(comments[0].body, /actions\/runs\/11/);
         },
       },
-      ['permission', 'failure notice'],
+      ['permission', 'failure notice', 'failure'],
     );
   }
 

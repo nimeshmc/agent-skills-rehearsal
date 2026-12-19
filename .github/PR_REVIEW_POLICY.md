@@ -22,20 +22,25 @@ The workflow checks current repository permissions even for organization members
 
 1. The **authorize** job checks the rules above. It has no secrets.
 2. The **pr-review** job saves PR metadata, comments, reviews, commits and
-   checks to files. It checks out the **base** commit and revokes the read
-   token. A failure to confirm revocation stops the review.
+   checks to files, checks out the **base** commit, opens an `in_progress`
+   `PR Review` check on the PR's head commit using a short-lived `checks: write`
+   App token, and revokes both pre-review tokens. A failure to confirm
+   revocation stops the review.
 3. Codex (`gpt-6.1-sol` on Struct's Azure OpenAI) reviews the three-dot diff
    between the base and the PR. It runs read-only, with no network and no GitHub
    token.
-4. A final step posts the result as the review App
-   (`struct-review[bot]`). Each finding starts with ℹ️ **INFO**, ⚠️ **WARNING**
-   or ❌ **ERROR**.
+4. After Codex exits, trusted steps mint short-lived App tokens to post the
+   result as the review App (`struct-review[bot]`, `pull-requests: write`) and
+   complete the `PR Review` check run (`checks: write`). Each finding starts
+   with ℹ️ **INFO**, ⚠️ **WARNING** or ❌ **ERROR**.
 
 ## When the bot approves
 
-Use the workflow run in Actions to track progress. The reviewer posts its
-decision directly on the PR. It attempts to add the existing `ai-approved`
-label after approval. Only the review on the current revision is authoritative.
+The `PR Review` check on the PR's head commit (owned by `struct-review[bot]`)
+tracks progress (`in_progress` to `success`, `failure`, or `cancelled`). The
+reviewer posts its decision directly on the PR and attempts to add the existing
+`ai-approved` label after approval. Only the review on the current revision is
+authoritative.
 
 The bot posts an **APPROVE** review when all these conditions hold.
 
@@ -93,10 +98,13 @@ A skipped PR job alone gives no evidence about package contents.
   the PR as git objects, and installs or builds nothing. Codex loads its
   instruction files and config from the base branch, never from the PR.
 - **Minimal tokens.** The workflow uses a read-only default token and scopes
-  each App token to this repository. The only write request is for pull
-  requests after the model exits. Invalid model output produces a failure
-  notice without posting the raw response. The Azure OpenAI key stays in
-  the Codex action's proxy.
+  each App token to this repository. Write tokens are minted only outside
+  inference and split by least privilege: `checks: write` only for the
+  `PR Review` check run, and `pull-requests: write` only for posting feedback
+  after the model exits. Pre-review tokens (including the start check token)
+  are revoked with verified HTTP 204 responses before Codex starts. Invalid
+  model output produces a failure notice without posting the raw response. The
+  Azure OpenAI key stays in the Codex action's proxy.
 - **Prompt injection is the remaining exposure.** The diff, description and
   comments are text the model reads, and anyone can write them. Crafted text
   could make the reviewer miss a problem, write a misleading summary, or post an
@@ -110,9 +118,9 @@ A skipped PR job alone gives no evidence about package contents.
 
 Organization secrets, shared with this repository:
 `PR_REVIEW_GH_APP_CLIENT_ID`, `PR_REVIEW_GH_APP_PRIVATE_KEY` (the review App)
-and `AZURE_OPENAI_KEY`. The App needs Pull requests write and read access to
-Contents, Metadata, Issues and Checks. No App token needs Contents, Issues
-or Checks write access. Keep the default Actions token read-only. Without the
+and `AZURE_OPENAI_KEY`. The App needs Pull requests and Checks write access,
+plus read access to Contents, Metadata and Issues. No App token needs Contents
+or Issues write access. Keep the default Actions token read-only. Without the
 organization variable `PR_REVIEW_BOT`, the workflow assumes the review App's
 login is `struct-review[bot]`.
 
